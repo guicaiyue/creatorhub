@@ -1,8 +1,8 @@
 name: Build Docker image
 
 # 触发：
-#   - 推送到 main（每次合并都出 latest + sha 标签）
-#   - 打 tag（v*）出语义化版本标签
+#   - 推送到 main（每次合并都出 latest + sha 标签；变量 AUTOLOOP_ENABLED=true 时再通知 NAS 上线）
+#   - 打 tag（v*）出语义化版本标签（只出安装包，不自动上线服务）
 #   - 手动触发（workflow_dispatch）
 on:
   push:
@@ -64,6 +64,75 @@ jobs:
           # 多架构：NAS 是 x86_64，本机也是；预留 arm64 供 Mac/树莓派。
           platforms: linux/amd64,linux/arm64
 
+  # 镜像推完后通知中台：creatorhub.release 由 NAS 的「CreatorHub：自动上线」动作处理。
+  # 这里内联发送，不复用 nas-ops 的 notify-autoloop.yml —— 那个仓库是私有的，
+  # 公开仓库不能引用私有仓库的 reusable workflow。
+  notify:
+    needs: build
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.AUTOLOOP_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    env:
+      HUB: ${{ secrets.AUTOLOOP_HOOK_URL }}
+      KEY: ${{ secrets.AUTOLOOP_SOURCE_KEY }}
+      TYPE: creatorhub.release
+      REPO: ${{ github.repository }}
+      SHA: ${{ github.sha }}
+      REF: ${{ github.ref }}
+      MSG: ${{ github.event.head_commit.message || '' }}
+      PATHS: app,frontend,deploy,Dockerfile,requirements.txt,package.json,package-lock.json
+      WAIT: "300"
+      UA: Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36
+    steps:
+      - name: 发上线事件
+        run: |
+          set -euo pipefail
+          [ -n "$HUB" ] || { echo "没有配 AUTOLOOP_HOOK_URL"; exit 1; }
+          [ -n "$KEY" ] || { echo "没有配 AUTOLOOP_SOURCE_KEY"; exit 1; }
+          id="${TYPE}:${REPO}:${SHA}:${GITHUB_RUN_ID}"
+          detail=$(jq -cn --arg repo "$REPO" --arg ref "$REF" --arg sha "$SHA" \
+            --arg msg "$MSG" --arg paths "$PATHS" \
+            '{repo:$repo, ref:$ref, sha:$sha, message:$msg,
+              paths:($paths | split(",") | map(select(length > 0)))}')
+          payload=$(jq -cn --arg id "$id" --arg type "$TYPE" --arg subject "$REPO" \
+            --arg summary "${REPO} ${SHA:0:12}" --arg detail "$detail" \
+            --arg link "https://github.com/${REPO}/commit/${SHA}" \
+            '{id:$id, type:$type, subject:$subject, summary:$summary, detail:$detail, link:$link}')
+          resp=$(curl -fsS -A "$UA" -X POST "$HUB/v1/events" \
+            -H "Authorization: Bearer $KEY" -H 'content-type: application/json' -d "$payload")
+          echo "$resp"
+          if [ "$(echo "$resp" | jq -r .duplicate)" = "true" ]; then
+            echo "这条事件之前已经记过，没有新的一轮。"
+            exit 0
+          fi
+          echo "EVENT=$(echo "$resp" | jq -r .event)" >> "$GITHUB_ENV"
+          echo "EVENT_ID=$id" >> "$GITHUB_ENV"
+
+      - name: 等 NAS 动作跑完
+        run: |
+          set -uo pipefail
+          [ -n "${EVENT:-}" ] || { echo "没有新事件（重复触发），不用等。"; exit 0; }
+          rounds=$(( ${WAIT:-300} / 5 ))
+          for i in $(seq 1 $rounds); do
+            sleep 5
+            body=$(curl -fsS -A "$UA" -H "Authorization: Bearer $KEY" "$HUB/v1/events/$EVENT" || true)
+            [ -n "$body" ] || continue
+            state=$(echo "$body" | jq -r '(.runs[0].state) // "none"')
+            echo "第 $i 次：state=$state"
+            case "$state" in
+              done|nothing)
+                echo "$body" | jq -r '.runs[0].summary // ""'
+                echo "这一轮做完了。"
+                exit 0 ;;
+              cancelled)
+                echo "这一轮被取消了："; echo "$body" | jq -c '.runs[0]' | head -c 600; exit 1 ;;
+            esac
+          done
+          echo "等了五分钟还没结论，去中台看：$EVENT_ID" >&2
+          exit 1
+
   # 构建完通知（可选：把镜像地址写进 job summary，方便部署时复制）。
   summary:
     needs: build
@@ -75,7 +144,7 @@ jobs:
           echo "" >> $GITHUB_STEP_SUMMARY
           echo '```' >> $GITHUB_STEP_SUMMARY
           echo "ghcr.io/${{ github.repository_owner }}/creatorhub:latest" >> $GITHUB_STEP_SUMMARY
-          echo "ghcr.io/${{ github.repository_owner }}/creatorhub:sha-$(git rev-parse --short HEAD)" >> $GITHUB_STEP_SUMMARY
+          echo "ghcr.io/${{ github.repository_owner }}/creatorhub:sha-${GITHUB_SHA::7}" >> $GITHUB_STEP_SUMMARY
           echo '```' >> $GITHUB_STEP_SUMMARY
           echo "" >> $GITHUB_STEP_SUMMARY
           echo "NAS 部署：\`docker compose -f deploy/docker-compose.yml pull && docker compose -f deploy/docker-compose.yml up -d\`" >> $GITHUB_STEP_SUMMARY
