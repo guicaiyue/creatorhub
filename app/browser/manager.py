@@ -705,10 +705,13 @@ class BrowserManager:
             effective = self.effective_browser_backend(identity)
             if effective == FINGERPRINT_CHROMIUM_BACKEND:
                 backend = FINGERPRINT_CHROMIUM_BACKEND
+            elif effective == CLOAK_CDP_BACKEND:
+                backend = CLOAK_CDP_BACKEND
             else:
                 backend = "cdp" if self._uses_xhs_cdp(identity) else "patchright"
         is_cdp = backend == "cdp"
         is_fingerprint = backend == FINGERPRINT_CHROMIUM_BACKEND
+        is_cloak = backend == CLOAK_CDP_BACKEND
         runtime_id = ""
         runtime_version = ""
         runtime_label = ""
@@ -735,13 +738,14 @@ class BrowserManager:
         fallback = bool(fallback_reason)
         backend_label = (
             "系统 Chrome · CDP" if is_cdp
+            else "CloakBrowser · 共享渲染" if is_cloak
             else runtime_label if is_fingerprint
             else "Patchright Chromium · 回退" if fallback
             else "Patchright Chromium"
         )
         snapshot = {
             "browser": (
-                "chrome" if is_cdp
+                "chrome" if is_cdp or is_cloak
                 else "fingerprint-chromium" if is_fingerprint
                 else (self._browser_channel or "chromium")
             ),
@@ -755,8 +759,10 @@ class BrowserManager:
                 if is_fingerprint else bool(headless)
             ),
             "identity_mode": identity.identity_mode,
-            "profile_dir": (str(self._runtime_profile_dir(identity, runtime_id))
-                            if is_fingerprint else identity.profile_dir),
+            "profile_dir": (
+                str(self._environment_profile_dir(identity)) if is_cloak
+                else str(self._runtime_profile_dir(identity, runtime_id))
+                if is_fingerprint else identity.profile_dir),
             "has_proxy": bool(str(identity.proxy or "").strip()),
             "backend": backend,
             "backend_label": backend_label,
@@ -1880,8 +1886,9 @@ class BrowserManager:
                         start_minimized=(identity.platform == "twitter"),
                     )
                     self._backend_by_key[key] = (
-                        FINGERPRINT_CHROMIUM_BACKEND
-                        if effective_backend == FINGERPRINT_CHROMIUM_BACKEND
+                        effective_backend
+                        if effective_backend in {
+                            FINGERPRINT_CHROMIUM_BACKEND, CLOAK_CDP_BACKEND}
                         else "patchright"
                     )
                     if effective_backend == FINGERPRINT_CHROMIUM_BACKEND:
