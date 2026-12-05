@@ -69,6 +69,20 @@ chmod +x start.sh
 
 首次运行自动准备虚拟环境、Python 依赖、浏览器组件和 `config.yaml`，随后打开 `http://127.0.0.1:8000`。
 
+### 服务器 / Docker 版（本 fork 新增）
+
+浏览器内核外置到共享 CloakBrowser 渲染服务（`cloakserve`，每账号一个 seed 派生独立 Chrome），
+支持密码认证与 tailnet 访问，镜像不含浏览器：
+
+```bash
+cp deploy/.env.example deploy/.env.local    # 填 CREATORHUB_AUTH_PASSWORD
+docker compose -f deploy/docker-compose.yml --env-file deploy/.env.local up -d
+```
+
+镜像由 CI 在 push 到 `main` 时构建推送 `ghcr.io/guicaiyue/creatorhub:latest`（amd64 + arm64）。
+部署 / 升级 / 排障见 [`deploy/README.md`](deploy/README.md)，方案与验证记录见
+[`docs/REFACTOR-server-web.md`](docs/REFACTOR-server-web.md)。
+
 ## 使用文档
 
 详细功能、平台差异、操作步骤和配置统一维护在 **[使用指南](https://3441293738.github.io/creatorhub/guide/)**：

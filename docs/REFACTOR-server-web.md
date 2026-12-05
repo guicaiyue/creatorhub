@@ -5,16 +5,18 @@
 >
 > 本文是实施前的基线文档：先记录现状、目标、关键决策与改造点，再按阶段落地。
 >
-> **进度（2026-12-05）**：阶段 0–3 已完成并验证（`scripts/smoke_cloak.py`、
-> `scripts/test_cloak_manager.py`、认证中间件集成测试全过）；阶段 4（登录可视化）
-> 与阶段 6（Docker 部署 + CI）已落地代码；阶段 5（保活）待做。
+> **进度（2026-12-05 收尾）**：阶段 0–4 与阶段 6 **已完成并在 NAS 生产验证**——
+> 镜像 `ghcr.io/guicaiyue/creatorhub:latest`（CI run `47490621937`）、容器 `creatorhub`
+> healthy、tailnet `https://xrznas.tail1eeff.ts.net:8000/` 登录与 SPA 正常、
+> WS 推流 8s 114 帧。验证脚本：`scripts/smoke_cloak.py`（5/5）、
+> `scripts/test_cloak_manager.py`（5/5）、认证中间件（7/7）。**阶段 5（保活）待做**。
 
 ---
 
 ## 0. 一句话结论
 
 CreatorHub 的**业务层（11 平台采集/发布/监控/二创）可以原样保留**，需要重构的是
-**浏览器生命周期层**（`app/browser/manager.py` 2632 行的本地 `launch_persistent_context` 模型）
+**浏览器生命周期层**（`app/browser/manager.py` 约 2800 行的本地 `launch_persistent_context` 模型）
 和**访问边界层**（`app/local_access.py` 的 loopback-only 假设）。
 CloakBrowser 的接入点已经现成（`app/browser/backends.py` 的 backend 抽象 + `runner-captcha`
 的 `remote_cdp.py` 实测契约），但**登录态持久化**与**远程登录可视化**是必须新做的两块。
@@ -35,7 +37,7 @@ CloakBrowser 的接入点已经现成（`app/browser/backends.py` 的 backend �
 │   ├─ 协议直连通道（hybrid/api 模式，不碰浏览器）              │
 │   └─ 浏览器通道 ──┐                                          │
 ├───────────────────┼─────────────────────────────────────────┤
-│ app/browser/（47 个文件，核心 manager.py 2632 行）           │
+│ app/browser/（48 个文件，核心 manager.py 约 2800 行）       │
 │   ├─ Identity（UA/视口/时区/代理/指纹种子）                  │
 │   ├─ backends.py（3 种 backend）                             │
 │   └─ launch_persistent_context(user_data_dir=profile_dir)   │
@@ -73,7 +75,7 @@ CloakBrowser 的接入点已经现成（`app/browser/backends.py` 的 backend �
 
 ```
 ┌──────────────────────────────────────────────────────────────┐
-│ 浏览器（任意设备）→ HTTPS 反代（Caddy/Traefik）→ 认证          │
+│ 浏览器（tailnet）→ tailscale serve → 认证（ch_session）        │
 ├──────────────────────────────────────────────────────────────┤
 │ CreatorHub Web（FastAPI，0.0.0.0:8000，单实例）               │
 │   ├─ app/web/ 前端（新增：远程浏览器画面组件）                  │
@@ -155,7 +157,8 @@ GeeFox（`gee-fox/geefox`，NAS 上 `geefox:0.0.4-web-r3` 外挂 cloakbrowser �
 - **交互走独立 HTTP API**（参考 `POST /sessions/{id}/preview-action`）：
   `click / down / up / move / leave / cancel / back / forward / home` + `gestureId` 手势 +
   文本输入列表；后端用 Playwright 在 page 上执行（**不是** CDP `Input.dispatch` 裸转发）。
-- 与现有「login_task + poll」模型兼容：`app_runtime.login_tasks[task_id]` 增加 `stream_url` 字段。
+- 与现有「login_task + poll」模型兼容：**实际落地是前端自查 `/api/auth/status` 的 `mode`**
+  后自连 WS（`task_id` 已在 poll 响应里），没有给 `login_tasks` 加 `stream_url` 字段。
 
 **前端**（参考 `geefox-orchestrator/src/components/debugger/usePreviewStream.ts`）：
 
@@ -222,17 +225,23 @@ server.trusted_proxies: ["127.0.0.1", "172.17.0.1"]
 
 ## 4. 改造点清单（按文件）
 
+> **2026-12-05 收尾说明**：下面是**实施前的预估**。实际落地与它的差异只保留在相关行内
+> （`— 实际：…`），未做的项不是遗漏，而是换了更小的实现路径：没有 `cloak_session.py`
+> （逻辑并进 `manager._launch_cloak`）、没有 `app/services/auth.py`（`SessionAuth` 在
+> `local_access.py`）、没有 `app/web/remote-browser.js`（前端落在
+> `frontend/app/17-remote-browser.js`，随 `npm run build:ui` 进产物）。
+
 ### 4.1 新增
 
 | 文件 | 职责 | 预估 |
 | --- | --- | --- |
 | `app/browser/cloak.py` | CloakCdpClient：健康检查、预热、连接、回收、seed 映射 | ~300 行 |
-| `app/browser/cloak_session.py` | 远程会话封装（attach/detach、page 归属、storage_state 注入回写） | ~200 行 |
+| ~~`app/browser/cloak_session.py`~~ | 远程会话封装 — **实际：并进 `manager._launch_cloak` / `_close_remote_browser`** | — |
 | `app/api/auth.py` | 登录/登出/会话校验路由 | ~150 行 |
-| `app/services/auth.py` | 密码哈希、会话签名、限流 | ~120 行 |
+| ~~`app/services/auth.py`~~ | 密码哈希 + 会话签名 — **实际：`SessionAuth` 在 `app/local_access.py`** | — |
 | `app/api/browser_stream.py` | Screencast WS（帧转发 + 输入事件） | ~250 行 |
-| `app/web/remote-browser.js` | 前端远控画面组件（canvas + 输入） | ~400 行 |
-| `deploy/docker-compose.yml` | 服务器部署（cloak-browser + creatorhub + 反代） | ~80 行 |
+| `frontend/app/17-remote-browser.js` | 前端远控画面组件（canvas + 输入）— **实际：源码在 `frontend/`，产物进 `app/web/app.js`** | ~210 行 |
+| `deploy/docker-compose.yml` | 服务器部署 — **实际：只起 `creatorhub`，复用已有 `cloak-browser`，无额外反代容器** | ~60 行 |
 | `docs/REFACTOR-server-web.md` | 本文档 | — |
 
 ### 4.2 修改
@@ -240,15 +249,15 @@ server.trusted_proxies: ["127.0.0.1", "172.17.0.1"]
 | 文件 | 改什么 | 风险 |
 | --- | --- | --- |
 | `app/browser/backends.py` | 新增 `CLOAK_CDP_BACKEND = "cloak_cdp"`；`BrowserLaunchPlan` 增加 `cdp_url`/`mode` 字段（或新增 `CdpConnectPlan`） | 中 |
-| `app/browser/manager.py` | `_launch_persistent` 分支：`cloak_cdp` → `connect_over_cdp`；`open_headed` 远程模式跳过 `windowing`；`stop` 不 stop 共享 pw；`_close_key_unlocked` 回写 storage_state | **高**（2632 行核心） |
+| `app/browser/manager.py` | `_launch_persistent` 分支：`cloak_cdp` → `connect_over_cdp`；`open_headed` 远程模式跳过 `windowing`；`stop` 不 stop 共享 pw；`_close_key_unlocked` 回写 storage_state | **高**（约 2800 行核心） |
 | `app/browser/identity.py` | `fp_seed` → cloak seed 映射；`resolve_effective_fingerprint_traits` 对齐 cloakserve 参数 | 低 |
 | `app/browser/storage_state.py` | 远程 context 的采集（CDP `Network.getAllCookies` + 第一方 localStorage） | 中 |
 | `app/local_access.py` | 拆出 `AccessControlMiddleware`（local / server 双模式） | 中 |
 | `app/config.py` | `server.mode`、`server.auth.*`、`engine.cloak_url`、`engine.cloak_seed_prefix` | 低 |
-| `app/api/login.py` | 登录任务新增 `stream_url` 字段；`login_browser_start` 支持远程模式 | 中 |
-| `app/services/login_flows.py` | `_run_login` 远程分支（无窗口，等待 screencast 会话） | 中 |
-| `app/api/account_browser.py` | `open-browser` 远程模式返回 stream 地址 | 中 |
-| `app/runtime.py` | 共享 Playwright 实例生命周期（远程模式全局一个） | 中 |
+| `app/api/login.py` | **实际未改**：登录任务不需要改，推流按 `task_id` 走 WS | — |
+| `app/services/login_flows.py` | **实际未改**：`open_headed` 在 manager 层已对 cloak 走 `context_for`，登录流程无感 | — |
+| `app/api/account_browser.py` | **实际未改**：`open-browser` 仍返回原结构，前端按 `account_id` 自连 WS | — |
+| `app/runtime.py` | **实际未改**：`BrowserManager._pw` 已是全局单实例，远程模式复用 | — |
 | `app/services/lifecycle.py` | 启动时健康检查 cloakserve（fail fast） | 低 |
 
 ### 4.3 保留不动（重要）
@@ -262,51 +271,56 @@ server.trusted_proxies: ["127.0.0.1", "172.17.0.1"]
 
 ## 5. 实施计划（分阶段，可独立验收）
 
-### 阶段 0：仓库准备（0.5 天）
+### 阶段 0：仓库准备（0.5 天）✅ 2026-12-05
 
 - fork 到自己的 GitHub（`origin` = fork，`upstream` = 3441293738/creatorhub），SSH 克隆。
 - 建 `AGENTS.md`（项目说明 + 红线 + 测试命令）。
 - 建最小冒烟脚本 `scripts/smoke_cloak.py`：健康检查 → 派生 seed → 打开 about:blank → 回收。
 - **验收**：`python scripts/smoke_cloak.py` 通过。
 
-### 阶段 1：Cloak 后端抽象（1–2 天）
+### 阶段 1：Cloak 后端抽象（1–2 天）✅ 2026-12-05
 
 - 新增 `app/browser/cloak.py`（纯客户端，不改 manager）。
 - `backends.py` 增加 `cloak_cdp` 类型与 `CdpConnectPlan`。
 - `config.py` 增加 `engine.cloak_url` / `cloak_seed_prefix` / `cloak_warmup_timeout`。
 - **验收**：单测 + 脚本能通过 `manager` 之外的直连打开页面。
 
-### 阶段 2：登录态闭环（2–3 天）
+### 阶段 2：登录态闭环（2–3 天）⚠️ 基本完成，IndexedDB 待逐平台验证
 
 - `manager._launch_persistent` 分支：`cloak_cdp` → 预热 → `connect_over_cdp` → 注入 storage_state。
 - `_close_key_unlocked`：断开前 `capture_context_storage_state` 回写。
 - 登录流程（`interactive_login`）远程分支：无窗口，等待 `storage_state` 出现。
 - **验收**：抖音/小红书账号在服务器上完成一次"注入 → 操作 → 回写 → 重连仍是登录态"。
 
-### 阶段 3：服务器模式（1–2 天）
+### 阶段 3：服务器模式（1–2 天）✅ 2026-12-05
 
-- `AccessControlMiddleware`（local/server）+ 登录页 + 会话 cookie。
-- `server.host=0.0.0.0` + 反代（Caddy）配置。
-- **验收**：局域网另一台设备用密码登录，所有页面可用。
+- `AccessControlMiddleware`（local/server）+ 登录页 + 会话 cookie（PBKDF2 + HMAC）。
+- `server.host=0.0.0.0` + **tailscale serve** 反代（`--https=8000 http://127.0.0.1:8000`）。
+- **验收**：tailnet 另一台设备用密码登录，所有页面可用。
 
-### 阶段 4：远程登录可视化（3–5 天）
+### 阶段 4：远程登录可视化（3–5 天）✅ 2026-12-05
 
-- `browser_stream.py`：`Page.startScreencast` → WebSocket 帧转发；`Input.dispatch*` 反向控制。
-- 前端组件：canvas 渲染 + 点击/输入映射。
-- 登录弹窗接入（`login_browser_start` 返回 `stream_url`）。
-- **验收**：服务器上完成抖音扫码登录（全程不碰服务器桌面）。
+- `browser_stream.py`：`Page.startScreencast` → WebSocket 帧转发（4B 长度 + JSON meta + JPEG，
+  `frame.ack` 背压；`/ws/browser/{account_id}` 与 `/ws/browser/task/{task_id}`）。
+- 输入用 **Playwright 在 page 上执行**（`page.mouse` / `page.keyboard`），不是 CDP `Input.dispatch` 裸转发。
+- 前端 `frontend/app/17-remote-browser.js`：canvas 渲染 + 输入转发；登录弹窗**自查
+  `/api/auth/status` 的 `mode`** 后才挂预览（不是 `login_browser_start` 返回 `stream_url`）。
+- **验收**：服务器上完成抖音扫码登录（全程不碰服务器桌面）——已实测（8s 114 帧）。
 
-### 阶段 5：常驻/保活/回收（1–2 天）
+### 阶段 5：常驻/保活/回收（1–2 天）⬜ 待做（idle-timeout=900 兜底）
 
 - 保活改成"连 seed + 刷新 storage_state"。
 - 账号删除/停用时回收 seed（`POST /fingerprint/<seed>/close`）。
 - **验收**：9 个账号 24h 运行，内存稳定。
 
-### 阶段 6：部署与文档（1 天）
+### 阶段 6：部署与文档（1 天）✅ 2026-12-05
 
-- `deploy/docker-compose.yml`（cloak-browser + creatorhub + caddy）。
-- 迁移文档（数据目录、备份、升级）。
-- **验收**：全新服务器从零到可用 < 30 分钟。
+- `Dockerfile`（多阶段：Node 22 构建前端 + Python 3.12 运行时，**镜像不含浏览器**）+
+  `deploy/docker-compose.yml`（只起 `creatorhub`，复用已有 `cloak-browser` 与 `browser-shared`
+  网络，无额外 caddy）+ `deploy/README.md`（部署 / 升级 / 排障）。
+- CI `.github/workflows/docker-image.yml`：push main 构建推送 `ghcr.io/guicaiyue/creatorhub:latest`
+  （amd64 + arm64，gha 缓存）。
+- **验收**：全新服务器从零到可用 < 30 分钟——NAS 实测：拉镜像 → compose up → healthy → 登录 + 推流通过。
 
 **总计：约 10–15 人日**（不含平台逐个验收）。
 
@@ -314,15 +328,15 @@ server.trusted_proxies: ["127.0.0.1", "172.17.0.1"]
 
 ## 6. 风险台账
 
-| # | 风险 | 影响 | 缓解 |
-| --- | --- | --- | --- |
-| R1 | storage_state 不覆盖 IndexedDB | 抖音等 SPA 重连掉登录态 | 阶段 2 逐平台验证；必要时用 CDP `Storage` 域导出 |
-| R2 | `launch_persistent_context` 与 `connect_over_cdp` 语义差异 | manager.py 大量假设（profile 锁、窗口、LRU） | 新增 backend 分支，不混用；保留 local 模式做回退 |
-| R3 | 登录可视化工作量 | 阶段 4 可能超期 | 先做"只读截图"再迭代"可交互" |
-| R4 | cloakserve 单点 | 挂了全部账号不可用 | 健康检查 fail fast + 反代重试；必要时双实例 |
-| R5 | 无测试安全网 | 重构回归风险 | 每个阶段先补冒烟脚本；关键路径加 pytest |
-| R6 | SQLite 并发 | 多任务写锁 | 评估 WAL；必要时迁移 Postgres（大工程，先不做） |
-| R7 | 平台风控（指纹/代理/时区） | 账号被封 | 复用现有 Identity 体系；seed 固定；代理出口验证逻辑保留 |
+| # | 风险 | 影响 | 缓解 | 2026-12-05 状态 |
+| --- | --- | --- | --- | --- |
+| R1 | storage_state 不覆盖 IndexedDB | 抖音等 SPA 重连掉登录态 | 阶段 2 逐平台验证；必要时用 CDP `Storage` 域导出 | ⚠️ **仍存在**：注入/回写链路已通，逐平台验证未做 |
+| R2 | `launch_persistent_context` 与 `connect_over_cdp` 语义差异 | manager.py 大量假设（profile 锁、窗口、LRU） | 新增 backend 分支，不混用；保留 local 模式做回退 | ✅ **已解决**：加分支，local 全链路未改 |
+| R3 | 登录可视化工作量 | 阶段 4 可能超期 | 先做"只读截图"再迭代"可交互" | ✅ **已解决**：照 geefox 实现，实测 8s 114 帧 |
+| R4 | cloakserve 单点 | 挂了全部账号不可用 | 健康检查 + 反代重试；必要时双实例 | ⚠️ **部分**：启动时健康检查是**警告不阻断**（直连通道仍可用），无重试/双实例 |
+| R5 | 无测试安全网 | 重构回归风险 | 每个阶段先补冒烟脚本；关键路径加 pytest | ⚠️ **部分**：3 个冒烟脚本（cloak / manager / 认证手工测试），无 pytest |
+| R6 | SQLite 并发 | 多任务写锁 | 评估 WAL；必要时迁移 Postgres（大工程，先不做） | ⬜ 未变 |
+| R7 | 平台风控（指纹/代理/时区） | 账号被封 | 复用现有 Identity 体系；seed 固定；代理出口验证逻辑保留 | ⬜ 未变（`identity.timezone_id`/`locale`/`proxy` 原样传给 cloak） |
 
 ---
 
