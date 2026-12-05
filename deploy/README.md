@@ -89,6 +89,6 @@ CI 会在 push 到 `main` 时自动构建推送 `ghcr.io/guicaiyue/creatorhub:la
 | --- | --- |
 | 容器起来但 502 | `docker logs creatorhub`；确认 `browser-shared` 网络存在 |
 | 登录后仍 401 | 检查 `CREATORHUB_SESSION_SECRET` 是否在重启后变化（应留空，自动持久化到卷） |
-| 远程画面黑屏 | `curl http://127.0.0.1:8000/ws/browser/task/<id>`（WS 需要浏览器）；确认 cloak 健康 |
+| 远程画面黑屏 | 浏览器 DevTools → Network → WS，看 `/ws/browser/task/<id>` 是否收到 `{"type":"ready"}` 与二进制帧；再用 `docker exec creatorhub curl -s http://cloak-browser:3000/` 确认进程表里有该 seed（`curl` 本身不能测 WebSocket） |
 | cloak 不可达 | `docker exec creatorhub curl -s http://cloak-browser:3000/` |
 | 代理吞内网 | 确认容器 `NO_PROXY` 含 `cloak-browser`（compose 已配） |
