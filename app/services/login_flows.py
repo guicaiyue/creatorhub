@@ -17,7 +17,11 @@ from app.account_merge import (
     reconcile_platform_accounts,
 )
 from app.browser import interactive_bilibili_login, interactive_channels_login, interactive_creator_login, interactive_facebook_login, interactive_instagram_login, interactive_ks_creator_login, interactive_ks_login, interactive_login, interactive_rednote_creator_login, interactive_rednote_login, interactive_tiktok_login, interactive_twitter_login, interactive_xhs_creator_login, interactive_xhs_login, interactive_youtube_login
-from app.browser.backends import ACCOUNT_BROWSER_BACKENDS, LOCAL_BACKEND
+from app.browser.backends import (
+    ACCOUNT_BROWSER_BACKENDS,
+    CLOAK_CDP_BACKEND,
+    LOCAL_BACKEND,
+)
 from app.browser.ip_fingerprint import derive_ip_fingerprint
 from app.db import get_session
 from app.models import DouyinAccount
@@ -633,8 +637,28 @@ def _validate_login_browser_backend(
     if not status["available"]:
         raise HTTPException(400, f"浏览器环境不可用：{status['detail']}")
     if str(platform or "").lower() == "xhs" and requested == "default":
+        # 历史行为：小红书登录固定用系统 Chrome（本地 CDP），所以 default 被
+        # 改写成 local。服务器版（cloak_cdp）不成立——cloak 本身就是「真实
+        # Chrome + 按账号 seed 隔离指纹」，本地 CDP 的偏好没有意义；此时
+        # 必须跟随全局 cloak，否则容器里没有 Chromium 会直接
+        # "Executable doesn't exist"（2026-12-05 NAS 实测）。
+        if _current_default_browser_backend() == CLOAK_CDP_BACKEND:
+            return CLOAK_CDP_BACKEND, ""
         return LOCAL_BACKEND, ""
     return requested, runtime_id
+
+
+def _current_default_browser_backend() -> str:
+    """全局实际生效的浏览器后端（manager 的默认值，不是配置原文）。
+
+    读 manager 而不是 ``cfg.engine.browser_backend``：manager 会把
+    「配了 cloak_cdp 但 cloak_url 为空」回退成 local，这里必须看到回退后的值。
+    """
+    try:
+        manager = getattr(app_runtime, "browser", None)
+        return str(getattr(manager, "default_browser_backend", "") or "")
+    except Exception:  # noqa: BLE001 - 启动早期没有 manager
+        return ""
 
 
 def _validate_prelogin_fingerprint(
