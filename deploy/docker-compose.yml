@@ -1,0 +1,61 @@
+# CreatorHub 服务器 Web 版部署（NAS / 本机通用）
+#
+# 前置：
+#   1. docker 网络 browser-shared 已存在（ cloak-browser compose 里创建，
+#      `--subnet 10.77.20.0/24`，与 runner-captcha / geefox 共用）；
+#   2. cloak-browser 容器运行中（cloakhq/cloakbrowser:0.7.3，healthy）；
+#   3. .env 里配置认证密码（或 auth_password_hash）。
+#
+# 使用：
+#   cp deploy/.env.example .env.local   # 填密码
+#   docker compose -f deploy/docker-compose.yml --env-file .env.local up -d
+#
+# 访问：
+#   本机：http://127.0.0.1:8000
+#   tailnet：tailscale serve --bg 8000（或已配置的 serve 端口）
+
+services:
+  creatorhub:
+    image: ${CREATORHUB_IMAGE:-ghcr.io/guicaiyue/creatorhub:latest}
+    container_name: creatorhub
+    restart: unless-stopped
+    # 容器内代理会吞内网 cloak 调用；直连 cloak-browser 必须绕过。
+    environment:
+      TZ: Asia/Shanghai
+      CREATORHUB_SERVER_MODE: "server"
+      CREATORHUB_AUTH_PASSWORD: ${CREATORHUB_AUTH_PASSWORD:-}
+      CREATORHUB_AUTH_PASSWORD_HASH: ${CREATORHUB_AUTH_PASSWORD_HASH:-}
+      CREATORHUB_SESSION_SECRET: ${CREATORHUB_SESSION_SECRET:-}
+      # 浏览器内核：CloakBrowser 共享渲染服务（容器内 DNS 名）。
+      CREATORHUB_BROWSER_BACKEND: "cloak_cdp"
+      CREATORHUB_CLOAK_URL: "${CREATORHUB_CLOAK_URL:-http://cloak-browser:3000}"
+      CREATORHUB_CLOAK_SEED_PREFIX: "${CREATORHUB_CLOAK_SEED_PREFIX:-ch-}"
+      NO_PROXY: "localhost,127.0.0.1,cloak-browser,172.17.0.1"
+    ports:
+      # 只监听回环：对外由 tailscale serve 反代（tailnet 访问）。
+      - "127.0.0.1:${CREATORHUB_PORT:-8000}:8000"
+    volumes:
+      # SQLite / 媒体 / 日志 / 会话密钥：唯一需要备份的目录。
+      - creatorhub-data:/app/data
+    networks:
+      - browser-shared
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8000/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "5"
+
+networks:
+  # 与 cloak-browser / runner-captcha / geefox 共享（已存在，不重复创建）。
+  browser-shared:
+    external: true
+
+volumes:
+  creatorhub-data:
+    name: creatorhub-data

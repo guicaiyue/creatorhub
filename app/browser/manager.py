@@ -29,6 +29,7 @@ from ..windowing import (CHROMIUM_WINDOW_CLASSES, bring_window_to_front,
                          capture_window_snapshot)
 from .backends import (
     ACCOUNT_BROWSER_BACKENDS,
+    CLOAK_CDP_BACKEND,
     DEFAULT_BACKEND,
     FINGERPRINT_CHROMIUM_BACKEND,
     LOCAL_BACKEND,
@@ -286,6 +287,11 @@ class BrowserManager:
                  fingerprint_chromium_platform: str = "auto",
                  fingerprint_chromium_runtimes: list[dict] | None = None,
                  fingerprint_default_runtime_id: str = "",
+                 cloak_url: str = "",
+                 cloak_seed_prefix: str = "ch-",
+                 cloak_warmup_timeout: float = 60.0,
+                 cloak_http_timeout: float = 5.0,
+                 cloak_reclaim_timeout: float = 15.0,
                  douyin_read_session_callback=None):
         self.default_ua = default_ua
         self.profiles_root = profiles_root
@@ -319,9 +325,21 @@ class BrowserManager:
         requested_backend = str(browser_backend or LOCAL_BACKEND).strip().lower()
         self.default_browser_backend = (
             requested_backend
-            if requested_backend in {LOCAL_BACKEND, FINGERPRINT_CHROMIUM_BACKEND}
+            if requested_backend in {
+                LOCAL_BACKEND, FINGERPRINT_CHROMIUM_BACKEND, CLOAK_CDP_BACKEND}
             else LOCAL_BACKEND
         )
+        # ── CloakBrowser 共享渲染服务（browser_backend=cloak_cdp）──
+        self._cloak_url = str(cloak_url or "").strip().rstrip("/")
+        self._cloak_seed_prefix = (
+            str(cloak_seed_prefix or "ch-").strip() or "ch-")
+        self._cloak_warmup_timeout = max(1.0, float(cloak_warmup_timeout))
+        self._cloak_http_timeout = max(1.0, float(cloak_http_timeout))
+        self._cloak_reclaim_timeout = max(1.0, float(cloak_reclaim_timeout))
+        self._cloak_client_obj = None
+        # key -> 远程 Browser（connect_over_cdp 的返回值，与本地 context 分开存）
+        self._remote_browsers: Dict[Any, Any] = {}
+        self._remote_seeds: Dict[Any, str] = {}
         self._fingerprint_backends: Dict[str, FingerprintChromiumBackend] = {}
         self._fingerprint_runtime_enabled: Dict[str, bool] = {}
         self.default_fingerprint_runtime_id = str(
@@ -488,7 +506,12 @@ class BrowserManager:
 
     def _environment_profile_dir(self, identity: Identity) -> Path:
         """Return the exact persistent directory that owns this environment."""
-        if self.effective_browser_backend(identity) == FINGERPRINT_CHROMIUM_BACKEND:
+        effective = self.effective_browser_backend(identity)
+        if effective == CLOAK_CDP_BACKEND:
+            # 远程共享渲染没有本地 profile 目录；返回虚拟路径供签名/诊断
+            # 使用（不要 mkdir，避免在本地留下无意义的空目录）。
+            return Path(self.profiles_root) / "_cloak" / str(identity.key or "default")
+        if effective == FINGERPRINT_CHROMIUM_BACKEND:
             return self._runtime_profile_dir(
                 identity, self.effective_fingerprint_runtime_id(identity))
         return Path(identity.profile_dir)
@@ -604,9 +627,32 @@ class BrowserManager:
 
     async def start(self):
         self._pw = await async_playwright().start()
-        self._chrome_major = await self._detect_chrome_major()
+        # 远程共享渲染（cloak_cdp）不需要本机 Chromium：跳过本地内核探测
+        # （服务器上没装 Chrome 时每次 8s 超时会拖慢启动），改用 cloakserve
+        # 的健康检查做启动诊断。
+        if self.default_browser_backend == CLOAK_CDP_BACKEND and self._cloak_url:
+            await self._probe_cloak_startup()
+            self._chrome_major = None
+            self._browser_channel = None
+        else:
+            self._chrome_major = await self._detect_chrome_major()
         self._cdp_backend = XhsCdpBackend(
             self._pw, self.profiles_root)
+
+    async def _probe_cloak_startup(self) -> None:
+        """启动时健康检查 cloakserve（**只读进程表**，不派生 Chrome）。
+
+        不阻断启动：cloak 不可用时直连通道（read_mode=api 等）仍可用，
+        界面里「浏览器内核」会显示不可用；管理员修好容器后无需重启服务。
+        """
+        try:
+            health = await self._cloak_client().health()
+        except Exception as exc:  # noqa: BLE001 - 启动诊断不阻断
+            _log.warning("cloakserve 健康检查失败: %s", exc)
+            return
+        _log.info(
+            "cloakserve 就绪: %s",
+            json.dumps(health, ensure_ascii=False)[:200])
 
     async def _detect_chrome_major(self) -> Optional[int]:
         """选择可用浏览器并探测其 Chromium 大版本。
@@ -743,6 +789,11 @@ class BrowserManager:
         async with self._cv_lock:
             for key in list(self._contexts):
                 await self._close_key_unlocked(key)
+            # 远程 Browser 可能没有对应 context（连接失败/未注入），兜底断开。
+            for key in list(self._remote_browsers):
+                browser = self._remote_browsers.pop(key, None)
+                seed = self._remote_seeds.pop(key, "")
+                await self._close_remote_browser(browser, seed)
             self._background_headed_keys.clear()
             self._recent_storage_states.clear()
         if self._pw:
@@ -846,6 +897,10 @@ class BrowserManager:
         if requested not in ACCOUNT_BROWSER_BACKENDS:
             requested = DEFAULT_BACKEND
         if requested == DEFAULT_BACKEND:
+            # 全局默认是 cloak_cdp 时，只有配置了 cloak_url 才生效；
+            # 否则安静回退到 local（本机开发不受影响）。
+            if self.default_browser_backend == CLOAK_CDP_BACKEND and self._cloak_url:
+                return CLOAK_CDP_BACKEND
             if (
                 self.default_browser_backend == FINGERPRINT_CHROMIUM_BACKEND
                 and self._has_available_fingerprint_runtime()
@@ -875,6 +930,14 @@ class BrowserManager:
             )
         else:
             name = value
+        if name == CLOAK_CDP_BACKEND:
+            # 同步状态只反映「配置完整」；可达性由启动时的异步健康检查判定。
+            return {
+                "name": name,
+                "available": bool(self._cloak_url),
+                "detail": ("" if self._cloak_url
+                           else "未配置 engine.cloak_url"),
+            }
         if name == FINGERPRINT_CHROMIUM_BACKEND:
             selected_id = str(runtime_id or self.default_fingerprint_runtime_id).strip()
             backend = self._fingerprint_backends.get(selected_id)
@@ -1188,12 +1251,90 @@ class BrowserManager:
                 return "write_env_blocked:账号代理的浏览器出口验证已过期"
         return ""
 
+    # ── CloakBrowser 远程共享渲染（browser_backend=cloak_cdp）──
+    def _cloak_client(self):
+        """惰性构造 CloakCdpClient；未配置 URL 时抛可诊断错误。"""
+        if self._cloak_client_obj is None:
+            if not self._cloak_url:
+                raise BrowserBackendUnavailableError(
+                    "browser_backend=cloak_cdp 需要 engine.cloak_url"
+                    "（例如 http://cloak-browser:3000）")
+            from .cloak import CloakCdpClient
+            self._cloak_client_obj = CloakCdpClient(
+                self._cloak_url,
+                seed_prefix=self._cloak_seed_prefix,
+                warmup_timeout=self._cloak_warmup_timeout,
+                http_timeout=self._cloak_http_timeout,
+                reclaim_timeout=self._cloak_reclaim_timeout,
+            )
+        return self._cloak_client_obj
+
+    async def _launch_cloak(self, identity: Identity) -> BrowserContext:
+        """连接 cloakserve 的 per-seed 远程 Chrome。
+
+        与本地 backend 的差异（见 ``docs/REFACTOR-server-web.md`` §3）：
+        - 没有可执行文件、profile 目录、本地窗口（windowing 调用全部跳过）；
+        - 身份由 cloakserve 的 per-connection 参数（seed/timezone/locale/proxy）
+          在 Chrome **首次启动时**决定（first-launch-wins）；
+        - 登录态以 DB ``storage_state`` 为准（远程没有持久化 profile 目录）：
+          连接后注入，断开前由 ``_close_key_unlocked`` 回写。
+        """
+        if self._pw is None:
+            raise BrowserBackendUnavailableError("浏览器管理器尚未启动")
+        client = self._cloak_client()
+        endpoint = client.endpoint_for(
+            str(identity.platform or ""),
+            identity.account_id if identity.account_id is not None else "0",
+            fp_seed=str(identity.fp_seed or ""),
+            timezone=str(identity.timezone_id or ""),
+            locale=str(identity.locale or ""),
+            proxy=str(identity.proxy or ""),
+        )
+        browser = await client.connect(self._pw, endpoint)
+        # 远程 Chrome 的默认 context 就是该 seed 的 profile，直接复用；
+        # 不新建 context（共享 Chrome 的默认 context 归 seed 所有）。
+        ctx = browser.contexts[0] if browser.contexts else await browser.new_context()
+        self._remote_browsers[identity.key] = browser
+        self._remote_seeds[identity.key] = endpoint.seed
+        # 登录态桥接：远程 profile 不持久化，必须把 DB 快照注入当前 context。
+        await self._bridge_identity_cookies(ctx, identity)
+        if identity.platform == "rednote":
+            await install_rednote_domain_guard(ctx)
+        _log.info(
+            "cloak 已连接 account=%s platform=%s seed=%s",
+            identity.account_id, identity.platform, endpoint.seed)
+        return ctx
+
+    async def _close_remote_browser(self, browser: Any, seed: str) -> None:
+        """断开远程 CDP 连接（不杀共享 Chrome），并按需回收 seed。
+
+        ``browser.close()`` 对 ``connect_over_cdp`` 得到的 Browser 是
+        **断开连接**（2026-12-05 实测：Chrome 进程存活、connections 归零、
+        进入 ``idle_cleanup_pending``），不是关闭浏览器进程；共享 Chrome
+        由 cloakserve 的 ``--idle-timeout`` 统一回收。这里额外主动 POST
+        ``/fingerprint/<seed>/close``，省掉最多 15 分钟的空转内存。
+        """
+        try:
+            await browser.close()
+        except Exception as exc:  # noqa: BLE001 - 断开失败不阻塞关闭流程
+            _log.warning(
+                "cloak 断开连接失败 seed=%s err=%s", seed, type(exc).__name__)
+        if seed and self._cloak_client_obj is not None:
+            try:
+                await self._cloak_client_obj.reclaim(seed)
+            except Exception as exc:  # noqa: BLE001 - 回收是清理动作
+                _log.info(
+                    "cloak 回收 seed 失败（idle-timeout 会兜底）seed=%s err=%s",
+                    seed, type(exc).__name__)
+
     # ── 持久化 context ──
     async def _launch_persistent(self, identity: Identity, headless: bool = True,
                                  *, start_minimized: bool = False
                                  ) -> BrowserContext:
         requested_headless = bool(headless)
         effective_backend = self.effective_browser_backend(identity)
+        if effective_backend == CLOAK_CDP_BACKEND:
+            return await self._launch_cloak(identity)
         if (effective_backend != FINGERPRINT_CHROMIUM_BACKEND
                 and self._browser_channel is None
                 and os.environ.get("CREATORHUB_BROWSER_AUTO_INSTALL") == "1"):
@@ -1498,6 +1639,8 @@ class BrowserManager:
 
     async def _close_key_unlocked(self, key: Any) -> None:
         ctx = self._contexts.pop(key, None)
+        remote_browser = self._remote_browsers.pop(key, None)
+        remote_seed = self._remote_seeds.pop(key, None)
         self._startup_pages.pop(key, None)
         session = self._cdp_sessions.pop(key, None)
         self._task_pages.pop(key, None)
@@ -1513,6 +1656,20 @@ class BrowserManager:
         try:
             if ctx is not None:
                 await self._flush_douyin_api_observer(key, ctx)
+            if remote_browser is not None:
+                # 远程共享渲染：profile 不持久化，关闭前把登录态快照进缓存，
+                # 上层（capture_live_storage_state）30s 内可读回写 DB。
+                # 然后断开 CDP 连接（不关共享 Chrome），并按需回收 seed。
+                if ctx is not None:
+                    with suppress(Exception):
+                        state = await capture_context_storage_state(ctx)
+                        if (isinstance(state, dict)
+                                and isinstance(state.get("cookies"), list)
+                                and state["cookies"]):
+                            self._recent_storage_states[key] = (
+                                time.monotonic(), state)
+                await self._close_remote_browser(remote_browser, remote_seed)
+                return
             if session is not None and self._cdp_backend is not None:
                 with suppress(Exception):
                     await self._cdp_backend.close(session)
@@ -1676,11 +1833,14 @@ class BrowserManager:
                 ctx = None
                 session = None
             if ctx is None:
-                target_pdir = (
-                    self._runtime_profile_dir(identity, runtime_id)
-                    if effective_backend == FINGERPRINT_CHROMIUM_BACKEND
-                    else Path(identity.profile_dir)
-                )
+                if effective_backend == CLOAK_CDP_BACKEND:
+                    # 远程共享渲染没有本地 profile 目录：用虚拟路径做签名/诊断，
+                    # 避免在本地建无意义的空目录，也避免误触 profile 冲突逻辑。
+                    target_pdir = self._environment_profile_dir(identity)
+                elif effective_backend == FINGERPRINT_CHROMIUM_BACKEND:
+                    target_pdir = self._runtime_profile_dir(identity, runtime_id)
+                else:
+                    target_pdir = Path(identity.profile_dir)
                 await self._close_same_profile_aliases_unlocked(
                     target_pdir, exclude_key=key)
                 await self._evict_if_needed()
@@ -2338,6 +2498,10 @@ class BrowserManager:
         context makes reads, account management and manual windows share the
         already-authenticated session instead of failing with a Profile conflict.
         """
+        # 远程共享渲染（CloakBrowser）：没有本地窗口可置前/最小化，
+        # 直接复用（或惰性创建）该账号的远程 context。windowing 调用全部跳过。
+        if self.effective_browser_backend(identity) == CLOAK_CDP_BACKEND:
+            return await self.context_for(identity)
         reuse_resident = (
             identity.platform in {"xhs", "rednote"}
             or (
@@ -2375,11 +2539,12 @@ class BrowserManager:
         runtime_id = (
             self.effective_fingerprint_runtime_id(identity)
             if effective_backend == FINGERPRINT_CHROMIUM_BACKEND else "")
-        target_pdir = (
-            self._runtime_profile_dir(identity, runtime_id)
-            if effective_backend == FINGERPRINT_CHROMIUM_BACKEND
-            else Path(identity.profile_dir)
-        )
+        if effective_backend == CLOAK_CDP_BACKEND:
+            target_pdir = self._environment_profile_dir(identity)
+        elif effective_backend == FINGERPRINT_CHROMIUM_BACKEND:
+            target_pdir = self._runtime_profile_dir(identity, runtime_id)
+        else:
+            target_pdir = Path(identity.profile_dir)
         proxy_signature = self.proxy_signature(identity.proxy)
         async with self._cv_lock:
             self._contexts[identity.key] = ctx
@@ -2389,8 +2554,9 @@ class BrowserManager:
                 if getattr(page, "url", "") == "about:blank")
             self._last_used[identity.key] = time.time()
             self._backend_by_key[identity.key] = (
-                FINGERPRINT_CHROMIUM_BACKEND
-                if effective_backend == FINGERPRINT_CHROMIUM_BACKEND
+                effective_backend
+                if effective_backend in {
+                    FINGERPRINT_CHROMIUM_BACKEND, CLOAK_CDP_BACKEND}
                 else "patchright")
             self._headless_by_key[identity.key] = False
             if runtime_id:

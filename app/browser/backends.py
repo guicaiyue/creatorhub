@@ -21,10 +21,14 @@ from .identity import Identity, resolve_effective_fingerprint_traits
 DEFAULT_BACKEND = "default"
 LOCAL_BACKEND = "local"
 FINGERPRINT_CHROMIUM_BACKEND = "fingerprint_chromium"
+#: 远程共享渲染服务（CloakBrowser / cloakserve）：不启动本地进程，
+#: 按账号 seed 连接 ``http://cloak-browser:3000?fingerprint=<seed>``。
+CLOAK_CDP_BACKEND = "cloak_cdp"
 ACCOUNT_BROWSER_BACKENDS = {
     DEFAULT_BACKEND,
     LOCAL_BACKEND,
     FINGERPRINT_CHROMIUM_BACKEND,
+    CLOAK_CDP_BACKEND,
 }
 
 _BLOCKED_EXTRA_ARG_PREFIXES = {
@@ -252,6 +256,106 @@ class FingerprintChromiumBackend:
             # The upstream runtime documents that headless only normalizes the
             # UA and still leaks other headless traits.  Keep it opt-in.
             headless=bool(requested_headless and self.allow_headless),
+            engine_controlled_identity=True,
+            runtime_id=self.runtime_id,
+            version=self.version,
+        )
+
+
+# ── CloakBrowser 远程 CDP ──────────────────────────────────────────────
+
+
+@dataclass(frozen=True)
+class CdpConnectPlan:
+    """远程共享渲染服务的「连接计划」。
+
+    与 :class:`BrowserLaunchPlan` 的区别：远程没有可执行文件、没有本地
+    profile 目录、没有 ``--headless`` 概念（cloakserve 的 Xvfb 天然有头）。
+    身份由 cloakserve 的 per-connection 参数（seed/timezone/locale/proxy）
+    在 Chrome **首次启动时**决定（first-launch-wins）。
+    """
+
+    name: str
+    label: str
+    cdp_url: str
+    seed: str
+    #: 账号画像字段（远程连接参数，不是启动参数）。
+    timezone: str = ""
+    locale: str = ""
+    proxy: str = ""
+    engine_controlled_identity: bool = True
+    runtime_id: str = ""
+    version: str = ""
+
+
+class CloakCdpBackend:
+    """CloakBrowser 共享渲染服务后端。
+
+    ``available`` 是**同步**属性（供 ``backend_status`` 等同步路径使用），
+    只反映「是否配置了 cloak URL」；真正的可达性由 ``app.browser.cloak``
+    的异步健康检查负责（启动时 fail fast，运行期按请求探测）。
+
+    账号 → seed 的映射由 :class:`app.browser.cloak.CloakCdpClient` 提供，
+    本类只负责把 ``Identity`` 翻译成连接计划。
+    """
+
+    name = CLOAK_CDP_BACKEND
+    label = "CloakBrowser · 共享渲染服务"
+
+    def __init__(
+        self,
+        base_url: str = "",
+        *,
+        seed_prefix: str = "ch-",
+        runtime_id: str = "",
+        version: str = "",
+        label: str = "",
+    ):
+        self.base_url = str(base_url or "").strip().rstrip("/")
+        self.seed_prefix = str(seed_prefix or "ch-")
+        self.runtime_id = str(runtime_id or "").strip()
+        self.version = str(version or "").strip()
+        self.label = str(label or "").strip() or self.__class__.label
+
+    @property
+    def available(self) -> bool:
+        """仅表示「配置完整」；可达性由异步健康检查判定。"""
+        return bool(self.base_url)
+
+    @property
+    def unavailable_reason(self) -> str:
+        if not self.base_url:
+            return "未配置 engine.cloak_url（例如 http://cloak-browser:3000）"
+        return ""
+
+    def connect_plan(self, identity: Identity) -> CdpConnectPlan:
+        """账号画像 → 远程连接计划（seed 稳定、参数与 cloakserve 对齐）。"""
+        if not self.available:
+            raise BrowserBackendUnavailableError(self.unavailable_reason)
+        # 延迟导入：backends.py 被 manager 在模块级导入，cloak 模块依赖
+        # httpx，保持与现有 backend 一致的 import 负担。
+        from .cloak import CloakCdpClient
+
+        client = CloakCdpClient(
+            self.base_url,
+            seed_prefix=self.seed_prefix,
+        )
+        endpoint = client.endpoint_for(
+            str(identity.platform or ""),
+            identity.account_id if identity.account_id is not None else "0",
+            fp_seed=str(identity.fp_seed or ""),
+            timezone=str(identity.timezone_id or ""),
+            locale=str(identity.locale or ""),
+            proxy=str(identity.proxy or ""),
+        )
+        return CdpConnectPlan(
+            name=self.name,
+            label=self.label,
+            cdp_url=endpoint.connect_url(),
+            seed=endpoint.seed,
+            timezone=endpoint.timezone,
+            locale=endpoint.locale,
+            proxy=endpoint.proxy,
             engine_controlled_identity=True,
             runtime_id=self.runtime_id,
             version=self.version,

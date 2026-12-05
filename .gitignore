@@ -36,17 +36,12 @@ dist/
 .agents/
 .superpowers/
 GEMINI.md
-AGENTS.md
-
 # Runtime data (login states, downloaded media, remix outputs/caches, sqlite db, uploads)
 data/
 media/
 logs/
 *.db
 config.yaml
-
-# 内部方案文档(不随公开仓库发布)
-docs/
 
 # 品牌图标设计稿(暂不随仓库提交)
 assets/brand/

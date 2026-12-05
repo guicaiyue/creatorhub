@@ -167,6 +167,13 @@ async def lifespan(app: FastAPI):
                 app_runtime.cfg.engine.fingerprint_chromium_platform),
             fingerprint_chromium_runtimes=runtime_specs,
             fingerprint_default_runtime_id=default_runtime_id,
+            # CloakBrowser 共享渲染服务（browser_backend=cloak_cdp 时生效）：
+            # 服务器 Web 版把浏览器内核外置到 cloakserve，账号按 seed 隔离。
+            cloak_url=app_runtime.cfg.engine.cloak_url,
+            cloak_seed_prefix=app_runtime.cfg.engine.cloak_seed_prefix,
+            cloak_warmup_timeout=app_runtime.cfg.engine.cloak_warmup_timeout,
+            cloak_http_timeout=app_runtime.cfg.engine.cloak_http_timeout,
+            cloak_reclaim_timeout=app_runtime.cfg.engine.cloak_reclaim_timeout,
             douyin_read_session_callback=login_sessions_service._persist_douyin_read_session,
         )
         await app_runtime.browser.start()

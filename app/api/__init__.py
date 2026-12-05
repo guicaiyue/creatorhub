@@ -4,6 +4,8 @@ from __future__ import annotations
 from fastapi import FastAPI, Request
 
 from ..agent.api import create_router as create_agent_router
+from . import auth
+from . import browser_stream
 from . import login
 from . import contents
 from . import workbench
@@ -54,6 +56,10 @@ async def _agent_create_monitor(payload: dict, request: Request):
 
 def register_routes(app: FastAPI) -> None:
     """按业务域挂载全部 HTTP 路由，保持原有 URL 契约与执行语义不变。"""
+    # 服务器模式认证（登录/登出/状态）；local 模式下同样可访问，行为幂等。
+    app.include_router(auth.router)
+    # 远程浏览器画面推流（登录/手动操作的服务器可视化）。
+    app.include_router(browser_stream.router)
     app.include_router(login.router)
     app.include_router(contents.router)
     app.include_router(workbench.router)

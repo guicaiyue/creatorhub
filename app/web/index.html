@@ -10304,6 +10304,16 @@
       </div>
       <div id="qrbox" style="display:none;margin-bottom:14px">
         <div class="mut" id="qrstatus">准备中…</div>
+        <!-- 服务器模式：远程浏览器画面（CDP Screencast）；local 模式保持隐藏 -->
+        <div id="remote-browser" hidden style="margin-top:10px">
+          <div style="display:flex;gap:8px;align-items:center;margin-bottom:6px">
+            <span class="mut" id="remote-browser-status" style="font-size:12px;flex:0 0 auto"></span>
+            <span class="mut" id="remote-browser-url" style="font-size:12px;flex:1 1 auto;overflow:hidden;text-overflow:ellipsis;white-space:nowrap"></span>
+            <button class="ghost" type="button" onclick="remoteBrowserBack()" style="flex:0 0 auto">后退</button>
+            <button class="ghost" type="button" onclick="remoteBrowserReload()" style="flex:0 0 auto">刷新</button>
+          </div>
+          <canvas id="remote-browser-canvas" style="width:100%;max-height:60vh;background:#000;border-radius:8px;cursor:crosshair;display:block;outline:none"></canvas>
+        </div>
       </div>
       <div id="cookiebox" style="display:none" class="stack">
         <div>

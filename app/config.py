@@ -53,8 +53,16 @@ class EngineConfig:
     profiles_dir: str = "./data/profiles"   # 每账号持久化浏览器 profile 根目录
     max_live_contexts: int = 6              # 同时常驻的浏览器 context 上限(LRU 驱逐,控内存)
     # 全局浏览器运行时；账号可用 browser_backend 单独覆盖。
-    browser_backend: str = "local"          # local | fingerprint_chromium
+    #   local / fingerprint_chromium：本地进程（默认）
+    #   cloak_cdp：远程共享渲染服务（CloakBrowser / cloakserve），服务器 Web 版用
+    browser_backend: str = "local"          # local | fingerprint_chromium | cloak_cdp
     fingerprint_chromium_path: str = ""     # 开源 fingerprint-chromium 的 chrome/chrome.exe
+    # ── CloakBrowser 共享渲染服务（browser_backend=cloak_cdp 时生效）──
+    cloak_url: str = ""                     # 如 http://cloak-browser:3000（容器内）/ http://127.0.0.1:3000（本机）
+    cloak_seed_prefix: str = "ch-"          # 账号 seed 前缀；同机其他系统（runner-captcha 用 rc-）必须区分
+    cloak_warmup_timeout: float = 60.0      # 预热 /json/version/ 的轮询上限（秒）
+    cloak_http_timeout: float = 5.0         # 健康检查 / 回收请求超时（秒）
+    cloak_reclaim_timeout: float = 15.0     # 回收 seed 超时（秒）
     fingerprint_chromium_root: str = ""     # 多内核扫描根目录；递归发现 chrome/chrome.exe
     fingerprint_chromium_allow_headless: bool = False  # 上游无头画像不完整，默认强制有头
     fingerprint_chromium_platform: str = "auto"       # auto | windows | linux | macos
@@ -182,6 +190,20 @@ class EngineConfig:
 class ServerConfig:
     host: str = "127.0.0.1"
     port: int = 8000
+    # 访问模式：local=仅回环（默认，桌面版行为）；server=允许远程访问（需要认证）。
+    mode: str = "local"                     # local | server
+    # 认证（mode=server 时生效）。两种密码配置二选一：
+    #   auth_password       明文（开发/内网）
+    #   auth_password_hash  ``salt$pbkdf2_sha256``（生产，由 scripts/hash_password.py 生成）
+    auth_enabled: bool = True
+    auth_password: str = ""
+    auth_password_hash: str = ""
+    # 会话签名密钥（空=自动生成并持久化到 <data>/.session_secret，600）。
+    session_secret: str = ""
+    session_ttl_seconds: int = 7 * 24 * 3600
+    # 反向代理（tailscale serve / Caddy）的客户端 IP 白名单，逗号分隔；
+    # 仅用于采信 X-Forwarded-For 做日志，认证本身只看 cookie。
+    trusted_proxies: str = ""
 
 
 @dataclass
@@ -265,7 +287,14 @@ def load_config(path: str | None = None) -> Config:
     if p.exists():
         raw = yaml.safe_load(p.read_text(encoding="utf-8")) or {}
         s = raw.get("server", {})
-        cfg.server = ServerConfig(**{k: s[k] for k in ("host", "port") if k in s})
+        cfg.server = ServerConfig(**{
+            k: s[k] for k in ServerConfig.__dataclass_fields__ if k in s})
+        cfg.server.mode = (
+            "server" if str(cfg.server.mode or "local").strip().lower() == "server"
+            else "local"
+        )
+        cfg.server.session_ttl_seconds = max(
+            60, int(cfg.server.session_ttl_seconds or 0))
         e = raw.get("engine", {})
         cfg.engine = EngineConfig(**{k: v for k, v in e.items()
                                      if k in EngineConfig.__dataclass_fields__})
@@ -362,9 +391,19 @@ def load_config(path: str | None = None) -> Config:
                 0, int(cfg.engine.xhs_cdp_idle_seconds))
         backend = str(cfg.engine.browser_backend or "local").strip().lower()
         cfg.engine.browser_backend = (
-            backend if backend in {"local", "fingerprint_chromium"}
+            backend if backend in {"local", "fingerprint_chromium", "cloak_cdp"}
             else "local"
         )
+        # CloakBrowser 共享渲染服务：URL 去尾斜杠，超时值兜底（避免配置写 0 后永不超时）。
+        cfg.engine.cloak_url = str(cfg.engine.cloak_url or "").strip().rstrip("/")
+        cfg.engine.cloak_seed_prefix = (
+            str(cfg.engine.cloak_seed_prefix or "ch-").strip() or "ch-")
+        cfg.engine.cloak_warmup_timeout = max(
+            1.0, float(cfg.engine.cloak_warmup_timeout or 60.0))
+        cfg.engine.cloak_http_timeout = max(
+            1.0, float(cfg.engine.cloak_http_timeout or 5.0))
+        cfg.engine.cloak_reclaim_timeout = max(
+            1.0, float(cfg.engine.cloak_reclaim_timeout or 15.0))
         fingerprint_platform = str(
             cfg.engine.fingerprint_chromium_platform or "auto"
         ).strip().lower()
@@ -407,6 +446,34 @@ def load_config(path: str | None = None) -> Config:
         cfg.db_path = (raw.get("storage", {}) or {}).get("db_path", cfg.db_path)
         px = raw.get("proxies") or []
         cfg.proxies = [str(p).strip() for p in px if str(p).strip()]
+    # ── 环境变量覆盖（容器部署常用；必须在 `if p.exists()` 外面，
+    #    容器里没有 config.yaml 时也要生效）──
+    for env_name, field_name in (
+        ("CREATORHUB_SERVER_MODE", "mode"),
+        ("CREATORHUB_AUTH_PASSWORD", "auth_password"),
+        ("CREATORHUB_AUTH_PASSWORD_HASH", "auth_password_hash"),
+        ("CREATORHUB_SESSION_SECRET", "session_secret"),
+    ):
+        value = os.environ.get(env_name)
+        if value:
+            setattr(cfg.server, field_name, value)
+    cfg.server.mode = (
+        "server" if str(cfg.server.mode or "local").strip().lower() == "server"
+        else "local"
+    )
+    cfg.server.session_ttl_seconds = max(
+        60, int(cfg.server.session_ttl_seconds or 0))
+    for env_name, field_name in (
+        ("CREATORHUB_BROWSER_BACKEND", "browser_backend"),
+        ("CREATORHUB_CLOAK_URL", "cloak_url"),
+        ("CREATORHUB_CLOAK_SEED_PREFIX", "cloak_seed_prefix"),
+    ):
+        value = os.environ.get(env_name)
+        if value:
+            setattr(cfg.engine, field_name, value)
+    # CloakBrowser URL 规范化（去尾斜杠）。
+    cfg.engine.cloak_url = str(cfg.engine.cloak_url or "").strip().rstrip("/")
+
     env_log_dir = os.environ.get("CREATORHUB_LOG_DIR", "").strip()
     if env_log_dir:
         cfg.logging.dir = env_log_dir

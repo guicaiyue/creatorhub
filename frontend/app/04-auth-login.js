@@ -865,9 +865,24 @@ function loginEnvironmentText(env) {
   if (env.fallback_reason) text += "（" + env.fallback_reason + "）";
   return text;
 }
+let _remotePreviewMode = null;
+// 服务器模式：登录窗口在服务器上，把浏览器画面推到弹窗（CDP Screencast）。
+async function maybeAttachRemotePreview(taskId) {
+  if (typeof attachRemotePreview !== "function") return;  // 构建产物顺序兜底
+  try {
+    if (_remotePreviewMode === null) {
+      const status = await api("/api/auth/status");
+      _remotePreviewMode = String((status && status.mode) || "local");
+    }
+    if (_remotePreviewMode === "server") attachRemotePreview({ taskId });
+  } catch (_) {
+    _remotePreviewMode = "local";
+  }
+}
 function pollLogin(tid) {
   clearInterval(qrTimer);
   clearTimeout(qrTimer);
+  maybeAttachRemotePreview(tid);
   let accountShown = false;
   const tick = async () => {
     try {
@@ -900,12 +915,15 @@ function pollLogin(tid) {
           setTimeout(() => { $("qrbox").style.display = "none"; }, 650);
         }
         refreshAccounts();
+        if (typeof detachRemotePreview === "function") detachRemotePreview();
         return;
       } else if (res.status === "expired") {
         clearTimeout(qrTimer); $("qrstatus").textContent = "超时未登录,请重试"; toast("二维码超时,请重试", "err");
+        if (typeof detachRemotePreview === "function") detachRemotePreview();
         return;
       } else if (res.status === "error") {
         clearTimeout(qrTimer); $("qrstatus").textContent = "出错: " + (res.error || ""); toast("登录出错:" + (res.error || ""), "err");
+        if (typeof detachRemotePreview === "function") detachRemotePreview();
         return;
       }
       qrTimer = setTimeout(tick, 600);
