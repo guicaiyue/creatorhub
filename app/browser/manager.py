@@ -913,7 +913,50 @@ class BrowserManager:
             ):
                 return FINGERPRINT_CHROMIUM_BACKEND
             return LOCAL_BACKEND
+        if (
+            requested == LOCAL_BACKEND
+            and self.default_browser_backend == CLOAK_CDP_BACKEND
+            and self._cloak_url
+            and not self._local_browser_runnable()
+        ):
+            # 容器版镜像不含 Chromium。账号上存的显式 local（旧前端按
+            # 小红书历史规则写入的）不能照做，否则每个任务都炸在
+            # "Executable doesn't exist at ..."。服务器版只有 cloak 能起浏览器。
+            _log.warning(
+                "账号浏览器后端为 local 但本机没有 Chromium，改用 cloak 共享渲染 key=%s",
+                str(getattr(identity, "key", "") or ""))
+            return CLOAK_CDP_BACKEND
         return requested
+
+    def _local_browser_runnable(self) -> bool:
+        """本机是否真有可执行的本地 Chromium（容器版里没有）。"""
+        if self._browser_channel:
+            return True
+        try:
+            if self._pw is None:
+                return False
+            executable = str(self._pw.chromium.executable_path or "")
+        except Exception:  # noqa: BLE001 - 探测失败按不可用处理
+            return False
+        return bool(executable) and Path(executable).is_file()
+
+    def local_backend_availability(self) -> Dict[str, Any]:
+        """本地（Patchright / 系统 Chrome）后端能不能真的起浏览器。
+
+        容器版（服务器版）镜像不含 Chromium，Patchright 要到
+        ``launch_persistent_context`` 才抛 ``Executable doesn't exist``。
+        选内核的界面与登录接口都按这里申报可用性，别把起不来的 local
+        摆成可选项（2026-12-05 NAS 实测：小红书扫码就是这样炸的）。
+        桌面版维持既有语义（组件缺失时由启动路径按需安装）。
+        """
+        if self._local_browser_runnable():
+            return {"available": True, "detail": ""}
+        if self.default_browser_backend != CLOAK_CDP_BACKEND:
+            return {"available": True, "detail": ""}
+        return {
+            "available": False,
+            "detail": "当前部署没有本地 Chromium（容器版请使用共享渲染后端 cloak_cdp）",
+        }
 
     def backend_status(
             self, requested: str = DEFAULT_BACKEND,
@@ -926,14 +969,17 @@ class BrowserManager:
                 "detail": "不支持的浏览器后端",
             }
         if value == DEFAULT_BACKEND:
-            name = (
-                FINGERPRINT_CHROMIUM_BACKEND
-                if (
-                    self.default_browser_backend == FINGERPRINT_CHROMIUM_BACKEND
-                    and self._has_available_fingerprint_runtime()
-                )
-                else LOCAL_BACKEND
-            )
+            if (self.default_browser_backend == CLOAK_CDP_BACKEND
+                    and self._cloak_url):
+                # default 在服务器版实际落到 cloak，诊断要报 cloak 而不是 local
+                name = CLOAK_CDP_BACKEND
+            elif (
+                self.default_browser_backend == FINGERPRINT_CHROMIUM_BACKEND
+                and self._has_available_fingerprint_runtime()
+            ):
+                name = FINGERPRINT_CHROMIUM_BACKEND
+            else:
+                name = LOCAL_BACKEND
         else:
             name = value
         if name == CLOAK_CDP_BACKEND:
@@ -961,7 +1007,12 @@ class BrowserManager:
                 "detail": ("内核运行时已停用" if not enabled
                            else backend.unavailable_reason),
             }
-        return {"name": LOCAL_BACKEND, "available": True, "detail": ""}
+        local_status = self.local_backend_availability()
+        return {
+            "name": LOCAL_BACKEND,
+            "available": bool(local_status["available"]),
+            "detail": str(local_status["detail"] or ""),
+        }
 
     def fingerprint_runtime_catalog(self) -> List[Dict[str, Any]]:
         rows = []
@@ -982,14 +1033,22 @@ class BrowserManager:
         return rows
 
     def backend_catalog(self) -> Dict[str, Any]:
+        local_status = self.local_backend_availability()
+        cloak_status = self.backend_status(CLOAK_CDP_BACKEND)
         return {
             "default": self.default_browser_backend,
             "backends": [
                 {
                     "name": LOCAL_BACKEND,
                     "label": "本地 Patchright / 系统 Chrome",
-                    "available": True,
-                    "detail": "",
+                    "available": bool(local_status["available"]),
+                    "detail": str(local_status["detail"] or ""),
+                },
+                {
+                    "name": CLOAK_CDP_BACKEND,
+                    "label": "CloakBrowser · 共享渲染",
+                    "available": bool(cloak_status["available"]),
+                    "detail": str(cloak_status["detail"] or ""),
                 },
                 {
                     "name": FINGERPRINT_CHROMIUM_BACKEND,

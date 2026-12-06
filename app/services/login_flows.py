@@ -633,6 +633,19 @@ def _validate_login_browser_backend(
     runtime_id = str(runtime_id or "").strip()
     if requested not in ACCOUNT_BROWSER_BACKENDS:
         raise HTTPException(400, "浏览器环境取值无效")
+    if (
+        requested == LOCAL_BACKEND
+        and _current_default_browser_backend() == CLOAK_CDP_BACKEND
+        and browser_runtimes_service._browser_backend_status(
+            CLOAK_CDP_BACKEND)["available"]
+    ):
+        # 服务器版（容器）镜像里没有 Chromium。显式 local 只可能来自历史
+        # 账号设置或没更新的前端——小红书历史上「default 改写成 local」那
+        # 条规则前端也抄了一份，于是后端这条分支永远收不到 default。
+        # 落到全局 cloak，别让 login 直接抛 patchright 的
+        # "Executable doesn't exist"（2026-12-05 NAS 实测）。
+        requested = CLOAK_CDP_BACKEND
+        runtime_id = ""
     status = browser_runtimes_service._browser_backend_status(requested, runtime_id)
     if not status["available"]:
         raise HTTPException(400, f"浏览器环境不可用：{status['detail']}")

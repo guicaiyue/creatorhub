@@ -536,11 +536,11 @@ async function setBrowserBackend(id) {
   const options = browserChoiceOptions(catalog, { localOnly: false });
   const currentChoice = account.browser_backend === "fingerprint_chromium" && account.browser_runtime_id
     ? `fingerprint_chromium::${account.browser_runtime_id}`
-    : (account.browser_backend || (isXhs ? "local" : "default"));
+    : (account.browser_backend || "default");
   const selected = await uiSelect({
     title: "账号浏览器环境",
     hint: isXhs
-      ? `${account.nickname} · 单号推荐系统 Chrome/CDP；同机多小红书号推荐切换至 Fingerprint Chromium 隔离硬件指纹。`
+      ? `${account.nickname} · 默认跟随全局内核；桌面版可用系统 Chrome/CDP，服务器版走共享渲染。同机多小红书号推荐切换至 Fingerprint Chromium 隔离硬件指纹。`
       : `${account.nickname} · 切换时会关闭该账号当前浏览器，下次任务使用新内核。`,
     options,
     value: currentChoice,

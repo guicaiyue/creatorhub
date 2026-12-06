@@ -3459,10 +3459,10 @@ async function choosePreLoginBrowserBackend({ platform = "" } = {}) {
   const selected = await uiSelect({
     title: "选择扫码登录环境",
     hint: isXhs
-      ? "单号推荐使用系统 Chrome/CDP 原生环境；同机运营多个小红书号时可选 Fingerprint Chromium 实现底层硬件指纹隔离。"
+      ? "默认跟随全局内核；桌面版可用系统 Chrome/CDP，服务器版走共享渲染。同机运营多个小红书号可选 Fingerprint Chromium 实现底层硬件指纹隔离。"
       : "扫码、Cookie 落地和后续账号任务将使用同一浏览器内核。新的指纹环境会同时打开环境体检标签。",
     options,
-    value: isXhs && preLoginBrowserBackend === "default" ? "local" : preLoginBrowserBackend,
+    value: preLoginBrowserBackend,
   });
   if (selected !== null) preLoginBrowserBackend = selected;
   return selected;
@@ -3551,7 +3551,7 @@ async function preparePreLoginEnvironment({ platform = PLATFORM } = {}) {
     return null;
   }
   const backendOpts = browserChoiceOptions(catalog, { localOnly: false });
-  const initialBackend = isXhs && preLoginBrowserBackend === "default" ? "local" : preLoginBrowserBackend;
+  const initialBackend = preLoginBrowserBackend;
   const effectiveFor = val => {
     const parts = browserChoiceParts(val);
     return parts.backend === "default" ? catalog.default : parts.backend;
@@ -3572,7 +3572,7 @@ async function preparePreLoginEnvironment({ platform = PLATFORM } = {}) {
           ${backendOpts.map(o => `<option value="${esc(o.value)}"${o.value === initialBackend ? " selected" : ""}${o.disabled ? " disabled" : ""}>${esc(o.label)}</option>`).join("")}
         </select>
         <p class="prelogin-env-hint">${isXhs
-          ? "单号推荐使用系统 Chrome/CDP 原生环境；同机运营多个小红书号可选 Fingerprint Chromium 隔离底层硬件指纹。"
+          ? "默认跟随全局内核；桌面版可用系统 Chrome/CDP，服务器版走共享渲染。同机运营多个小红书号可选 Fingerprint Chromium 隔离底层硬件指纹。"
           : "扫码、Cookie 落地与后续任务共用同一独立 Profile，确保登录态与环境一致。"}</p>
         <div class="prelogin-fp-row" id="pl-fp-row" hidden>
           <div>
@@ -3795,7 +3795,7 @@ async function startXhsLogin() {
       $("qrstatus").innerHTML = `${ic("i-eye")} <b>已有小红书扫码窗口</b>，已尝试切换到前台，请直接在该窗口继续。`;
       toast("已有扫码窗口，已切换到前台", "info");
     } else {
-      $("qrstatus").innerHTML = `${ic("i-eye")} <b>小红书官网首页已用系统 Chrome 打开</b>，请在窗口中点击「登录」并使用小红书 App 扫码。<br>如出现平台安全验证，自动任务会暂停，请只在当前窗口按提示完成。<br>主站登录成功后会保存读取登录态并自动关闭窗口。<br>如需发布，请随后单独点击「创作者登录」。`;
+      $("qrstatus").innerHTML = `${ic("i-eye")} <b>小红书官网首页已用当前浏览器内核打开</b>，请在窗口中点击「登录」并使用小红书 App 扫码。<br>如出现平台安全验证，自动任务会暂停，请只在当前窗口按提示完成。<br>主站登录成功后会保存读取登录态并自动关闭窗口。<br>如需发布，请随后单独点击「创作者登录」。`;
     }
     pollLogin(res.task_id);
   } catch (e) { $("qrstatus").textContent = "启动失败: " + e.message; toast("小红书登录启动失败:" + e.message, "err"); }
@@ -7337,11 +7337,11 @@ async function setBrowserBackend(id) {
   const options = browserChoiceOptions(catalog, { localOnly: false });
   const currentChoice = account.browser_backend === "fingerprint_chromium" && account.browser_runtime_id
     ? `fingerprint_chromium::${account.browser_runtime_id}`
-    : (account.browser_backend || (isXhs ? "local" : "default"));
+    : (account.browser_backend || "default");
   const selected = await uiSelect({
     title: "账号浏览器环境",
     hint: isXhs
-      ? `${account.nickname} · 单号推荐系统 Chrome/CDP；同机多小红书号推荐切换至 Fingerprint Chromium 隔离硬件指纹。`
+      ? `${account.nickname} · 默认跟随全局内核；桌面版可用系统 Chrome/CDP，服务器版走共享渲染。同机多小红书号推荐切换至 Fingerprint Chromium 隔离硬件指纹。`
       : `${account.nickname} · 切换时会关闭该账号当前浏览器，下次任务使用新内核。`,
     options,
     value: currentChoice,
